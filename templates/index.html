@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Usumail</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 820px; margin: 2rem auto; padding: 0 1rem; background: #0f1115; color: #f3f4f6; }
+    .card { background: #181b22; border: 1px solid #2a2f3a; border-radius: 10px; padding: 1rem; margin-bottom: 1.25rem; }
+    input, textarea, button { width: 100%; box-sizing: border-box; margin-top: 0.5rem; padding: 0.65rem; border-radius: 8px; border: 1px solid #323846; background: #101318; color: #fff; font: inherit; }
+    button { background: #2563eb; border: none; font-weight: 600; cursor: pointer; }
+    button:hover { background: #1d4ed8; }
+    .msg { border-bottom: 1px solid #262b36; padding: 0.75rem 0; }
+    .msg:last-child { border-bottom: none; }
+    .meta { font-size: 0.85rem; color: #9ca3af; }
+  </style>
+</head>
+<body>
+  <h1>Usumail</h1>
+
+  <div class="card">
+    <h2>Compose</h2>
+    <input id="from" type="email" value="you@usumail.app" placeholder="From" />
+    <input id="to" type="email" placeholder="To (e.g. friend@example.com)" />
+    <input id="subject" type="text" placeholder="Subject" />
+    <textarea id="body" rows="4" placeholder="Write your message..."></textarea>
+    <button onclick="sendMail()">Send Mail</button>
+    <p id="status" class="meta"></p>
+  </div>
+
+  <div class="card">
+    <h2>Activity Feed</h2>
+    <div id="feed">Loading...</div>
+  </div>
+
+  <script>
+    async function loadMessages() {
+      const res = await fetch('/api/messages');
+      const data = await res.json();
+      const feed = document.getElementById('feed');
+      if (!data.messages.length) {
+        feed.innerHTML = '<p class="meta">No messages yet.</p>';
+        return;
+      }
+      feed.innerHTML = data.messages.map(m => `
+        <div class="msg">
+          <strong>${escapeHtml(m.subject)}</strong>
+          <div class="meta">From: ${escapeHtml(m.from)} → To: ${escapeHtml(m.to)}</div>
+          <p>${escapeHtml(m.body)}</p>
+        </div>
+      `).join('');
+    }
+
+    async function sendMail() {
+      const status = document.getElementById('status');
+      status.textContent = 'Sending...';
+      const payload = {
+        from: document.getElementById('from').value,
+        to: document.getElementById('to').value,
+        subject: document.getElementById('subject').value,
+        body: document.getElementById('body').value,
+      };
+      const res = await fetch('/api/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        status.textContent = data.error || 'Failed to send.';
+        return;
+      }
+      document.getElementById('body').value = '';
+      status.textContent = data.delivery;
+      loadMessages();
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, s => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[s]));
+    }
+
+    loadMessages();
+  </script>
+</body>
+</html>
