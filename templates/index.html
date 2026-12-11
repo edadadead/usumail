@@ -7,7 +7,7 @@
   <style>
     body { font-family: system-ui, sans-serif; max-width: 820px; margin: 2rem auto; padding: 0 1rem; background: #0d1015; color: #f3f4f6; }
     .card { background: #161a22; border: 1px solid #282e3b; border-radius: 10px; padding: 1.25rem; margin-bottom: 1.25rem; }
-    input[type="text"], input[type="password"], textarea, button {
+    input[type="text"], input[type="password"], textarea, select, button {
       width: 100%; box-sizing: border-box; margin-top: 0.5rem; padding: 0.65rem;
       border-radius: 8px; border: 1px solid #323949; background: #0f1319; color: #fff; font: inherit;
     }
@@ -19,12 +19,32 @@
     .msg { border-bottom: 1px solid #252b38; padding: 0.75rem 0; }
     .msg:last-child { border-bottom: none; }
     .meta { font-size: 0.85rem; color: #9ca3af; }
-    .badge { display: inline-block; padding: 2px 6px; border-radius: 4px; font-size: 0.75rem; background: #1e293b; color: #93c5fd; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 0.75rem; background: #1e293b; color: #93c5fd; }
     .hidden { display: none; }
   </style>
 </head>
 <body>
-  <h1>Usumail <span class="badge">@{{ domain }} only</span></h1>
+  <div class="row" style="justify-content: space-between; flex-wrap: wrap;">
+    <h1>
+      Usumail
+      <span class="badge">@{{ domain }} only</span>
+      <span class="badge">DC: {{ active_dc.name }} ({{ active_dc.region }})</span>
+    </h1>
+  </div>
+
+  <div class="card">
+    <label class="meta" for="dc-select">Active Data Center Server</label>
+    <div class="row">
+      <select id="dc-select" style="margin-top: 0;">
+        {% for key, dc in data_centers.items() %}
+          <option value="{{ dc.url }}" {% if key == active_dc_key %}selected{% endif %}>
+            {{ dc.name }} — {{ dc.url }}
+          </option>
+        {% endfor %}
+      </select>
+      <button class="secondary" style="width: auto; margin-top: 0;" onclick="switchDC()">Switch</button>
+    </div>
+  </div>
 
   <div id="auth-box" class="card">
     <h2>Sign In or Create Usumail Account</h2>
@@ -68,6 +88,13 @@
     let csrfToken = "{{ csrf_token }}";
     const DOMAIN = "{{ domain }}";
 
+    function switchDC() {
+      const targetUrl = document.getElementById("dc-select").value;
+      if (targetUrl && targetUrl !== window.location.origin) {
+        window.location.href = targetUrl;
+      }
+    }
+
     async function api(url, method = "GET", body = null) {
       const headers = { "X-CSRF-Token": csrfToken };
       if (body) headers["Content-Type"] = "application/json";
@@ -93,11 +120,7 @@
     async function auth(endpoint) {
       const status = document.getElementById("auth-status");
       const passInput = document.getElementById("auth-pass");
-      if (endpoint === "/api/register") {
-        passInput.setAttribute("autocomplete", "new-password");
-      } else {
-        passInput.setAttribute("autocomplete", "current-password");
-      }
+      passInput.setAttribute("autocomplete", endpoint === "/api/register" ? "new-password" : "current-password");
       status.textContent = "Authenticating...";
       const { ok, data } = await api(endpoint, "POST", {
         username: document.getElementById("auth-user").value,
@@ -136,7 +159,7 @@
         return;
       }
       document.getElementById("body").value = "";
-      status.textContent = `Delivered securely to ${data.to}`;
+      status.textContent = `Delivered securely to ${data.to} (${data.delivered_dc})`;
       loadMessages();
     }
 
