@@ -3,7 +3,7 @@ import re
 import secrets
 import time
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import timezone
 
 import psycopg
 from psycopg.rows import dict_row
@@ -13,17 +13,17 @@ from werkzeug.security import check_password_hash, generate_password_hash
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 
-# Harden session cookies
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Strict",
     SESSION_COOKIE_SECURE=os.environ.get("RENDER", "") != "",
-    MAX_CONTENT_LENGTH=64 * 1024,  # 64 KB max payload to prevent DoS
+    MAX_CONTENT_LENGTH=64 * 1024,
 )
 
 DOMAIN = "usumail.app"
 USERNAME_RE = re.compile(r"^[a-z0-9._-]{3,24}$")
 RATE_BUCKET = defaultdict(list)
+_DB_INITIALIZED = False
 
 
 def get_db():
@@ -33,7 +33,10 @@ def get_db():
     return psycopg.connect(db_url, row_factory=dict_row)
 
 
-def init_db():
+def ensure_db():
+    global _DB_INITIALIZED
+    if _DB_INITIALIZED:
+        return
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute("""
@@ -56,10 +59,7 @@ def init_db():
                 );
             """)
         conn.commit()
-
-
-if os.environ.get("DATABASE_URL"):
-    init_db()
+    _DB_INITIALIZED = True
 
 
 def rate_limited(key: str, limit: int = 10, window: int = 60) -> bool:
@@ -106,10 +106,14 @@ def me():
     uid = session.get("user_id")
     if not uid:
         return jsonify({"user": None, "csrf_token": session.get("csrf_token")})
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT id, username, email FROM users WHERE id = %s", (uid,))
-            user = cur.fetchone()
+    try:
+        ensure_db()
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, username, email FROM users WHERE id = %s", (uid,))
+                user = cur.fetchone()
+    except Exception:
+        return jsonify({"error": "Database unavailable."}), 503
     if not user:
         session.clear()
         return jsonify({"user": None})
@@ -136,6 +140,7 @@ def register():
     pw_hash = generate_password_hash(password)
 
     try:
+        ensure_db()
         with get_db() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -146,6 +151,8 @@ def register():
             conn.commit()
     except psycopg.errors.UniqueViolation:
         return jsonify({"error": "That Usumail address is already taken."}), 409
+    except Exception:
+        return jsonify({"error": "Database unavailable."}), 503
 
     session.clear()
     session["user_id"] = user["id"]
@@ -165,10 +172,14 @@ def login():
     username = raw_user.removesuffix(f"@{DOMAIN}")
     password = data.get("password") or ""
 
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT id, username, email, password_hash FROM users WHERE username = %s", (username,))
-            user = cur.fetchone()
+    try:
+        ensure_db()
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, username, email, password_hash FROM users WHERE username = %s", (username,))
+                user = cur.fetchone()
+    except Exception:
+        return jsonify({"error": "Database unavailable."}), 503
 
     if not user or not check_password_hash(user["password_hash"], password):
         return jsonify({"error": "Invalid username or password."}), 401
@@ -197,26 +208,29 @@ def list_messages():
     if not uid:
         return jsonify({"error": "Authentication required."}), 401
 
-    # Strict isolation: only returns mail where current user is sender OR recipient
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT
-                    m.id,
-                    s.email AS sender_email,
-                    r.email AS recipient_email,
-                    m.subject,
-                    m.body,
-                    m.created_at,
-                    (m.recipient_id = %s) AS is_inbox
-                FROM messages m
-                JOIN users s ON s.id = m.sender_id
-                JOIN users r ON r.id = m.recipient_id
-                WHERE m.recipient_id = %s OR m.sender_id = %s
-                ORDER BY m.created_at DESC
-                LIMIT 100
-            """, (uid, uid, uid))
-            rows = cur.fetchall()
+    try:
+        ensure_db()
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT
+                        m.id,
+                        s.email AS sender_email,
+                        r.email AS recipient_email,
+                        m.subject,
+                        m.body,
+                        m.created_at,
+                        (m.recipient_id = %s) AS is_inbox
+                    FROM messages m
+                    JOIN users s ON s.id = m.sender_id
+                    JOIN users r ON r.id = m.recipient_id
+                    WHERE m.recipient_id = %s OR m.sender_id = %s
+                    ORDER BY m.created_at DESC
+                    LIMIT 100
+                """, (uid, uid, uid))
+                rows = cur.fetchall()
+    except Exception:
+        return jsonify({"error": "Database unavailable."}), 503
 
     for row in rows:
         row["created_at"] = row["created_at"].astimezone(timezone.utc).isoformat()
@@ -241,7 +255,6 @@ def send_message():
     if not body:
         return jsonify({"error": "Message body is required."}), 400
 
-    # Enforce Usumail-only contact rule
     if "@" in to_raw:
         if not to_raw.endswith(f"@{DOMAIN}"):
             return jsonify({"error": f"External addresses blocked. You can only email @{DOMAIN} users."}), 400
@@ -252,18 +265,22 @@ def send_message():
     if not USERNAME_RE.match(target_username):
         return jsonify({"error": f"Invalid @{DOMAIN} recipient."}), 400
 
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT id, email FROM users WHERE username = %s", (target_username,))
-            recipient = cur.fetchone()
-            if not recipient:
-                return jsonify({"error": f"No Usumail user found for {target_username}@{DOMAIN}."}), 404
+    try:
+        ensure_db()
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, email FROM users WHERE username = %s", (target_username,))
+                recipient = cur.fetchone()
+                if not recipient:
+                    return jsonify({"error": f"No Usumail user found for {target_username}@{DOMAIN}."}), 404
 
-            cur.execute(
-                "INSERT INTO messages (sender_id, recipient_id, subject, body) VALUES (%s, %s, %s, %s) RETURNING id",
-                (uid, recipient["id"], subject, body),
-            )
-        conn.commit()
+                cur.execute(
+                    "INSERT INTO messages (sender_id, recipient_id, subject, body) VALUES (%s, %s, %s, %s) RETURNING id",
+                    (uid, recipient["id"], subject, body),
+                )
+            conn.commit()
+    except Exception:
+        return jsonify({"error": "Database unavailable."}), 503
 
     return jsonify({"ok": True, "to": recipient["email"]}), 201
 
