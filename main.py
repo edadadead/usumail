@@ -5,7 +5,9 @@ import sqlite3
 import time
 from collections import defaultdict
 from datetime import timedelta, timezone
+from urllib.parse import urlparse
 
+import requests
 from flask import Flask, jsonify, render_template, request, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -15,8 +17,32 @@ try:
 except ImportError:
     psycopg = None
 
+# ==============================================================================
+# EDIT YOUR DATA CENTERS & RENDER LINKS HERE
+# ==============================================================================
+DATA_CENTERS = {
+    "primary": {
+        "name": "Primary DC (UWS)",
+        "region": "frankfurt",
+        "url": "https://uwsmail.onrender.com",
+    },
+    "us-east": {
+        "name": "US East DC (Virginia)",
+        "region": "virginia",
+        "url": "https://usumail-us.onrender.com",
+    },
+    "asia": {
+        "name": "Asia DC (Singapore)",
+        "region": "singapore",
+        "url": "https://usumail-sg.onrender.com",
+    },
+}
+DEFAULT_DC_KEY = "primary"
+# ==============================================================================
+
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+CLUSTER_SECRET = os.environ.get("CLUSTER_SECRET") or app.secret_key
 
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
@@ -30,6 +56,23 @@ DOMAIN = "usumail.app"
 USERNAME_RE = re.compile(r"^[a-z0-9._-]{3,24}$")
 RATE_BUCKET = defaultdict(list)
 _DB_INITIALIZED = False
+
+
+def get_active_dc() -> tuple[str, dict]:
+    """Match active data center by request host, env var, or DEFAULT_DC_KEY."""
+    req_host = (request.headers.get("X-Forwarded-Host") or request.host or "").split(":")[0].lower()
+    for key, cfg in DATA_CENTERS.items():
+        cfg_host = urlparse(cfg["url"]).hostname or ""
+        if req_host and cfg_host.lower() == req_host:
+            return key, cfg
+
+    env_dc = (os.environ.get("DATA_CENTER") or os.environ.get("RENDER_REGION") or "").strip().lower()
+    for key, cfg in DATA_CENTERS.items():
+        if env_dc and (key.lower() == env_dc or cfg["region"].lower() == env_dc):
+            return key, cfg
+
+    fallback_key = DEFAULT_DC_KEY if DEFAULT_DC_KEY in DATA_CENTERS else next(iter(DATA_CENTERS))
+    return fallback_key, DATA_CENTERS[fallback_key]
 
 
 def bytes_to_io(data: bytes) -> str:
@@ -127,8 +170,18 @@ def ensure_db():
         db.execute(f"""
             CREATE TABLE IF NOT EXISTS messages (
                 id {id_col},
-                sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                sender_email TEXT NOT NULL,
                 recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                subject TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at {ts_col}
+            );
+        """)
+        db.execute(f"""
+            CREATE TABLE IF NOT EXISTS sent_messages (
+                id {id_col},
+                sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                recipient_email TEXT NOT NULL,
                 subject TEXT NOT NULL,
                 body TEXT NOT NULL,
                 created_at {ts_col}
@@ -174,14 +227,29 @@ def apply_security_headers(resp):
 def home():
     if "csrf_token" not in session:
         session["csrf_token"] = secrets.token_urlsafe(32)
-    return render_template("index.html", csrf_token=session["csrf_token"], domain=DOMAIN)
+    dc_key, dc_cfg = get_active_dc()
+    return render_template(
+        "index.html",
+        csrf_token=session["csrf_token"],
+        domain=DOMAIN,
+        active_dc_key=dc_key,
+        active_dc=dc_cfg,
+        data_centers=DATA_CENTERS,
+    )
 
 
 @app.get("/api/me")
 def me():
+    dc_key, dc_cfg = get_active_dc()
     uid = session.get("user_id")
     if not uid:
-        return jsonify({"user": None, "csrf_token": session.get("csrf_token")})
+        return jsonify({
+            "user": None,
+            "csrf_token": session.get("csrf_token"),
+            "active_dc_key": dc_key,
+            "active_dc": dc_cfg,
+            "data_centers": DATA_CENTERS,
+        })
     try:
         ensure_db()
         with get_db() as db:
@@ -191,7 +259,13 @@ def me():
     if not row:
         session.clear()
         return jsonify({"user": None})
-    return jsonify({"user": dict(row), "csrf_token": session.get("csrf_token")})
+    return jsonify({
+        "user": dict(row),
+        "csrf_token": session.get("csrf_token"),
+        "active_dc_key": dc_key,
+        "active_dc": dc_cfg,
+        "data_centers": DATA_CENTERS,
+    })
 
 
 @app.post("/api/register")
@@ -307,38 +381,91 @@ def list_messages():
     try:
         ensure_db()
         with get_db() as db:
-            rows = db.execute(
+            me_row = db.execute("SELECT email FROM users WHERE id = %s", (uid,)).fetchone()
+            if not me_row:
+                return jsonify({"error": "User not found."}), 401
+            my_email = me_row["email"]
+
+            inbox_rows = db.execute(
                 """
-                SELECT
-                    m.id,
-                    s.email AS sender_email,
-                    r.email AS recipient_email,
-                    m.subject,
-                    m.body,
-                    m.created_at,
-                    (m.recipient_id = %s) AS is_inbox
-                FROM messages m
-                JOIN users s ON s.id = m.sender_id
-                JOIN users r ON r.id = m.recipient_id
-                WHERE m.recipient_id = %s OR m.sender_id = %s
-                ORDER BY m.id DESC
+                SELECT id, sender_email, %s AS recipient_email, subject, body, created_at
+                FROM messages
+                WHERE recipient_id = %s
+                ORDER BY id DESC
                 LIMIT 100
                 """,
-                (uid, uid, uid),
+                (my_email, uid),
+            ).fetchall()
+
+            sent_rows = db.execute(
+                """
+                SELECT id, %s AS sender_email, recipient_email, subject, body, created_at
+                FROM sent_messages
+                WHERE sender_id = %s
+                ORDER BY id DESC
+                LIMIT 100
+                """,
+                (my_email, uid),
             ).fetchall()
     except Exception:
         return jsonify({"error": "Database unavailable."}), 503
 
-    messages = []
-    for r in rows:
+    combined = []
+    for r in inbox_rows:
         item = dict(r)
+        item["is_inbox"] = True
+        combined.append(item)
+    for r in sent_rows:
+        item = dict(r)
+        item["is_inbox"] = False
+        combined.append(item)
+
+    for item in combined:
         ts = item.get("created_at")
         if hasattr(ts, "astimezone"):
             item["created_at"] = ts.astimezone(timezone.utc).isoformat()
-        item["is_inbox"] = bool(item["is_inbox"])
-        messages.append(item)
+        else:
+            item["created_at"] = str(ts)
 
-    return jsonify({"messages": messages})
+    combined.sort(key=lambda x: x["created_at"], reverse=True)
+    return jsonify({"messages": combined[:100]})
+
+
+@app.post("/api/cluster/deliver")
+def cluster_deliver():
+    """Internal endpoint for another Usumail data center to deliver mail to a local user."""
+    provided = request.headers.get("X-Cluster-Secret", "")
+    if not provided or not secrets.compare_digest(provided, CLUSTER_SECRET):
+        return jsonify({"error": "Forbidden"}), 403
+
+    data = request.get_json(silent=True) or {}
+    target_username = (data.get("target_username") or "").strip().lower()
+    sender_email = (data.get("sender_email") or "").strip().lower()
+    subject = (data.get("subject") or "(No subject)").strip()[:140]
+    body = (data.get("body") or "").strip()[:10000]
+
+    if not USERNAME_RE.match(target_username) or not sender_email.endswith(f"@{DOMAIN}") or not body:
+        return jsonify({"error": "Invalid payload"}), 400
+
+    try:
+        ensure_db()
+        with get_db() as db:
+            recipient = db.execute(
+                "SELECT id, email FROM users WHERE username = %s",
+                (target_username,),
+            ).fetchone()
+            if not recipient:
+                return jsonify({"error": "Not found on this DC"}), 404
+
+            db.execute(
+                "INSERT INTO messages (sender_email, recipient_id, subject, body) VALUES (%s, %s, %s, %s)",
+                (sender_email, recipient["id"], subject, body),
+            )
+            db.commit()
+    except Exception:
+        return jsonify({"error": "Database error"}), 503
+
+    return jsonify({"ok": True}), 201
 
 
 @app.post("/api/send")
@@ -369,25 +496,65 @@ def send_message():
     if not USERNAME_RE.match(target_username):
         return jsonify({"error": f"Invalid @{DOMAIN} recipient."}), 400
 
+    target_email = f"{target_username}@{DOMAIN}"
+    active_key, active_dc = get_active_dc()
+
     try:
         ensure_db()
         with get_db() as db:
+            sender_row = db.execute("SELECT email FROM users WHERE id = %s", (uid,)).fetchone()
+            if not sender_row:
+                return jsonify({"error": "Authentication required."}), 401
+            sender_email = sender_row["email"]
+
+            # 1. Try local data center first
             recipient = db.execute(
                 "SELECT id, email FROM users WHERE username = %s",
                 (target_username,),
             ).fetchone()
-            if not recipient:
-                return jsonify({"error": f"No Usumail user found for {target_username}@{DOMAIN}."}), 404
 
-            db.execute(
-                "INSERT INTO messages (sender_id, recipient_id, subject, body) VALUES (%s, %s, %s, %s)",
-                (uid, recipient["id"], subject, body),
-            )
-            db.commit()
+            if recipient:
+                db.execute(
+                    "INSERT INTO messages (sender_email, recipient_id, subject, body) VALUES (%s, %s, %s, %s)",
+                    (sender_email, recipient["id"], subject, body),
+                )
+                db.execute(
+                    "INSERT INTO sent_messages (sender_id, recipient_email, subject, body) VALUES (%s, %s, %s, %s)",
+                    (uid, recipient["email"], subject, body),
+                )
+                db.commit()
+                return jsonify({"ok": True, "to": recipient["email"], "delivered_dc": active_dc["name"]}), 201
+
+            # 2. Try other configured data centers in DATA_CENTERS
+            for dc_key, dc_cfg in DATA_CENTERS.items():
+                if dc_key == active_key:
+                    continue
+                target_url = dc_cfg["url"].rstrip("/") + "/api/cluster/deliver"
+                try:
+                    resp = requests.post(
+                        target_url,
+                        headers={"X-Cluster-Secret": CLUSTER_SECRET},
+                        json={
+                            "target_username": target_username,
+                            "sender_email": sender_email,
+                            "subject": subject,
+                            "body": body,
+                        },
+                        timeout=6,
+                    )
+                    if resp.status_code == 201:
+                        db.execute(
+                            "INSERT INTO sent_messages (sender_id, recipient_email, subject, body) VALUES (%s, %s, %s, %s)",
+                            (uid, target_email, subject, body),
+                        )
+                        db.commit()
+                        return jsonify({"ok": True, "to": target_email, "delivered_dc": dc_cfg["name"]}), 201
+                except Exception:
+                    continue
+
+            return jsonify({"error": f"No Usumail user found for {target_email} on any data center."}), 404
     except Exception:
         return jsonify({"error": "Database unavailable."}), 503
-
-    return jsonify({"ok": True, "to": recipient["email"]}), 201
 
 
 if __name__ == "__main__":
