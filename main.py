@@ -1,14 +1,19 @@
 import os
 import re
 import secrets
+import sqlite3
 import time
 from collections import defaultdict
-from datetime import timezone
+from datetime import timedelta, timezone
 
-import psycopg
-from psycopg.rows import dict_row
 from flask import Flask, jsonify, render_template, request, session
 from werkzeug.security import check_password_hash, generate_password_hash
+
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:
+    psycopg = None
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
@@ -17,6 +22,7 @@ app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Strict",
     SESSION_COOKIE_SECURE=os.environ.get("RENDER", "") != "",
+    PERMANENT_SESSION_LIFETIME=timedelta(days=30),
     MAX_CONTENT_LENGTH=64 * 1024,
 )
 
@@ -26,39 +32,109 @@ RATE_BUCKET = defaultdict(list)
 _DB_INITIALIZED = False
 
 
-def get_db():
+def bytes_to_io(data: bytes) -> str:
+    """Convert raw bytes to i/o binary string where i=1 and o=0."""
+    return "".join(
+        "".join("i" if bit == "1" else "o" for bit in f"{b:08b}")
+        for b in data
+    )
+
+
+def io_to_bytes(io_str: str) -> bytes:
+    """Convert 8-char-per-byte i/o binary string back to raw bytes."""
+    if len(io_str) % 8 != 0:
+        raise ValueError("Invalid i/o binary length.")
+    bits = "".join("1" if ch == "i" else "0" if ch == "o" else "" for ch in io_str)
+    if len(bits) != len(io_str):
+        raise ValueError("Invalid character in i/o binary.")
+    return bytes(int(bits[i : i + 8], 2) for i in range(0, len(bits), 8))
+
+
+def encode_2layer_io(secret_hash: str) -> str:
+    """Layer 1: hash -> i/o binary. Layer 2: Layer 1 i/o string -> i/o binary."""
+    layer1_io = bytes_to_io(secret_hash.encode("utf-8"))
+    layer2_io = bytes_to_io(layer1_io.encode("ascii"))
+    return layer2_io
+
+
+def decode_2layer_io(layer2_io: str) -> str:
+    """Decode 2-layer i/o binary back to the original hash string."""
+    layer1_io = io_to_bytes(layer2_io).decode("ascii")
+    secret_hash = io_to_bytes(layer1_io).decode("utf-8")
+    return secret_hash
+
+
+class DBConnection:
+    def __init__(self, conn, is_postgres: bool):
+        self.conn = conn
+        self.is_postgres = is_postgres
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type:
+            self.conn.rollback()
+        self.conn.close()
+
+    def execute(self, sql: str, params: tuple = ()):
+        query = sql if self.is_postgres else sql.replace("%s", "?")
+        cur = self.conn.cursor()
+        cur.execute(query, params)
+        return cur
+
+    def commit(self):
+        self.conn.commit()
+
+
+def using_postgres() -> bool:
+    return bool(os.environ.get("DATABASE_URL")) and psycopg is not None
+
+
+def get_db() -> DBConnection:
     db_url = os.environ.get("DATABASE_URL")
-    if not db_url:
-        raise RuntimeError("DATABASE_URL environment variable is missing.")
-    return psycopg.connect(db_url, row_factory=dict_row)
+    if db_url:
+        if psycopg is None:
+            raise RuntimeError("psycopg is not installed for DATABASE_URL.")
+        conn = psycopg.connect(db_url, row_factory=dict_row)
+        return DBConnection(conn, is_postgres=True)
+
+    sqlite_path = os.environ.get("SQLITE_PATH", "usumail.db")
+    conn = sqlite3.connect(sqlite_path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    return DBConnection(conn, is_postgres=False)
 
 
 def ensure_db():
     global _DB_INITIALIZED
     if _DB_INITIALIZED:
         return
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS users (
-                    id SERIAL PRIMARY KEY,
-                    username TEXT UNIQUE NOT NULL,
-                    email TEXT UNIQUE NOT NULL,
-                    password_hash TEXT NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
-            """)
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS messages (
-                    id SERIAL PRIMARY KEY,
-                    sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                    recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                    subject TEXT NOT NULL,
-                    body TEXT NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
-            """)
-        conn.commit()
+    pg = using_postgres()
+    id_col = "SERIAL PRIMARY KEY" if pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    ts_col = "TIMESTAMPTZ NOT NULL DEFAULT NOW()" if pg else "TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP"
+
+    with get_db() as db:
+        db.execute(f"""
+            CREATE TABLE IF NOT EXISTS users (
+                id {id_col},
+                username TEXT UNIQUE NOT NULL,
+                email TEXT UNIQUE NOT NULL,
+                password_io_2layer TEXT NOT NULL,
+                created_at {ts_col}
+            );
+        """)
+        db.execute(f"""
+            CREATE TABLE IF NOT EXISTS messages (
+                id {id_col},
+                sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                subject TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at {ts_col}
+            );
+        """)
+        db.commit()
     _DB_INITIALIZED = True
 
 
@@ -108,16 +184,14 @@ def me():
         return jsonify({"user": None, "csrf_token": session.get("csrf_token")})
     try:
         ensure_db()
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT id, username, email FROM users WHERE id = %s", (uid,))
-                user = cur.fetchone()
+        with get_db() as db:
+            row = db.execute("SELECT id, username, email FROM users WHERE id = %s", (uid,)).fetchone()
     except Exception:
         return jsonify({"error": "Database unavailable."}), 503
-    if not user:
+    if not row:
         session.clear()
         return jsonify({"user": None})
-    return jsonify({"user": user, "csrf_token": session.get("csrf_token")})
+    return jsonify({"user": dict(row), "csrf_token": session.get("csrf_token")})
 
 
 @app.post("/api/register")
@@ -130,6 +204,7 @@ def register():
     data = request.get_json(silent=True) or {}
     username = (data.get("username") or "").strip().lower()
     password = data.get("password") or ""
+    remember = bool(data.get("remember", True))
 
     if not USERNAME_RE.match(username):
         return jsonify({"error": "Username must be 3-24 chars (a-z, 0-9, ., _, -)."}), 400
@@ -138,26 +213,36 @@ def register():
 
     email = f"{username}@{DOMAIN}"
     pw_hash = generate_password_hash(password)
+    pw_2layer_io = encode_2layer_io(pw_hash)
 
     try:
         ensure_db()
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO users (username, email, password_hash) VALUES (%s, %s, %s) RETURNING id, username, email",
-                    (username, email, pw_hash),
+        with get_db() as db:
+            if using_postgres():
+                row = db.execute(
+                    "INSERT INTO users (username, email, password_io_2layer) VALUES (%s, %s, %s) RETURNING id, username, email",
+                    (username, email, pw_2layer_io),
+                ).fetchone()
+            else:
+                cur = db.execute(
+                    "INSERT INTO users (username, email, password_io_2layer) VALUES (%s, %s, %s)",
+                    (username, email, pw_2layer_io),
                 )
-                user = cur.fetchone()
-            conn.commit()
-    except psycopg.errors.UniqueViolation:
-        return jsonify({"error": "That Usumail address is already taken."}), 409
-    except Exception:
+                row = db.execute(
+                    "SELECT id, username, email FROM users WHERE id = %s",
+                    (cur.lastrowid,),
+                ).fetchone()
+            db.commit()
+    except Exception as exc:
+        if "unique" in str(exc).lower():
+            return jsonify({"error": "That Usumail address is already taken."}), 409
         return jsonify({"error": "Database unavailable."}), 503
 
     session.clear()
-    session["user_id"] = user["id"]
+    session.permanent = remember
+    session["user_id"] = row["id"]
     session["csrf_token"] = secrets.token_urlsafe(32)
-    return jsonify({"user": user, "csrf_token": session["csrf_token"]}), 201
+    return jsonify({"user": dict(row), "csrf_token": session["csrf_token"]}), 201
 
 
 @app.post("/api/login")
@@ -171,20 +256,31 @@ def login():
     raw_user = (data.get("username") or "").strip().lower()
     username = raw_user.removesuffix(f"@{DOMAIN}")
     password = data.get("password") or ""
+    remember = bool(data.get("remember", True))
 
     try:
         ensure_db()
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT id, username, email, password_hash FROM users WHERE username = %s", (username,))
-                user = cur.fetchone()
+        with get_db() as db:
+            user = db.execute(
+                "SELECT id, username, email, password_io_2layer FROM users WHERE username = %s",
+                (username,),
+            ).fetchone()
     except Exception:
         return jsonify({"error": "Database unavailable."}), 503
 
-    if not user or not check_password_hash(user["password_hash"], password):
+    if not user:
+        return jsonify({"error": "Invalid username or password."}), 401
+
+    try:
+        stored_hash = decode_2layer_io(user["password_io_2layer"])
+    except Exception:
+        return jsonify({"error": "Stored credential format error."}), 500
+
+    if not check_password_hash(stored_hash, password):
         return jsonify({"error": "Invalid username or password."}), 401
 
     session.clear()
+    session.permanent = remember
     session["user_id"] = user["id"]
     session["csrf_token"] = secrets.token_urlsafe(32)
     return jsonify({
@@ -210,31 +306,39 @@ def list_messages():
 
     try:
         ensure_db()
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    SELECT
-                        m.id,
-                        s.email AS sender_email,
-                        r.email AS recipient_email,
-                        m.subject,
-                        m.body,
-                        m.created_at,
-                        (m.recipient_id = %s) AS is_inbox
-                    FROM messages m
-                    JOIN users s ON s.id = m.sender_id
-                    JOIN users r ON r.id = m.recipient_id
-                    WHERE m.recipient_id = %s OR m.sender_id = %s
-                    ORDER BY m.created_at DESC
-                    LIMIT 100
-                """, (uid, uid, uid))
-                rows = cur.fetchall()
+        with get_db() as db:
+            rows = db.execute(
+                """
+                SELECT
+                    m.id,
+                    s.email AS sender_email,
+                    r.email AS recipient_email,
+                    m.subject,
+                    m.body,
+                    m.created_at,
+                    (m.recipient_id = %s) AS is_inbox
+                FROM messages m
+                JOIN users s ON s.id = m.sender_id
+                JOIN users r ON r.id = m.recipient_id
+                WHERE m.recipient_id = %s OR m.sender_id = %s
+                ORDER BY m.id DESC
+                LIMIT 100
+                """,
+                (uid, uid, uid),
+            ).fetchall()
     except Exception:
         return jsonify({"error": "Database unavailable."}), 503
 
-    for row in rows:
-        row["created_at"] = row["created_at"].astimezone(timezone.utc).isoformat()
-    return jsonify({"messages": rows})
+    messages = []
+    for r in rows:
+        item = dict(r)
+        ts = item.get("created_at")
+        if hasattr(ts, "astimezone"):
+            item["created_at"] = ts.astimezone(timezone.utc).isoformat()
+        item["is_inbox"] = bool(item["is_inbox"])
+        messages.append(item)
+
+    return jsonify({"messages": messages})
 
 
 @app.post("/api/send")
@@ -267,18 +371,19 @@ def send_message():
 
     try:
         ensure_db()
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT id, email FROM users WHERE username = %s", (target_username,))
-                recipient = cur.fetchone()
-                if not recipient:
-                    return jsonify({"error": f"No Usumail user found for {target_username}@{DOMAIN}."}), 404
+        with get_db() as db:
+            recipient = db.execute(
+                "SELECT id, email FROM users WHERE username = %s",
+                (target_username,),
+            ).fetchone()
+            if not recipient:
+                return jsonify({"error": f"No Usumail user found for {target_username}@{DOMAIN}."}), 404
 
-                cur.execute(
-                    "INSERT INTO messages (sender_id, recipient_id, subject, body) VALUES (%s, %s, %s, %s) RETURNING id",
-                    (uid, recipient["id"], subject, body),
-                )
-            conn.commit()
+            db.execute(
+                "INSERT INTO messages (sender_id, recipient_id, subject, body) VALUES (%s, %s, %s, %s)",
+                (uid, recipient["id"], subject, body),
+            )
+            db.commit()
     except Exception:
         return jsonify({"error": "Database unavailable."}), 503
 
