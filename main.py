@@ -18,31 +18,17 @@ except ImportError:
     psycopg = None
 
 # ==============================================================================
-# EDIT YOUR DATA CENTERS & RENDER LINKS HERE
+# ADD A DATA CENTER: just add "Name": "https://your-render-url.onrender.com"
 # ==============================================================================
 DATA_CENTERS = {
-    "primary": {
-        "name": "Primary DC (UWS)",
-        "region": "frankfurt",
-        "url": "https://uwsmail.onrender.com",
-    },
-    "us-east": {
-        "name": "US East DC (Virginia)",
-        "region": "virginia",
-        "url": "https://usumail-us.onrender.com",
-    },
-    "asia": {
-        "name": "Asia DC (Singapore)",
-        "region": "singapore",
-        "url": "https://usumail-sg.onrender.com",
-    },
+    "Primary DC": "https://uwsmail.onrender.com",
+    "DC 2": "https://usumail-dc2.onrender.com",
 }
-DEFAULT_DC_KEY = "primary"
 # ==============================================================================
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
-CLUSTER_SECRET = os.environ.get("CLUSTER_SECRET") or app.secret_key
+CLUSTER_SECRET = os.environ.get("CLUSTER_SECRET") or ""
 
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
@@ -55,62 +41,45 @@ app.config.update(
 DOMAIN = "usumail.app"
 USERNAME_RE = re.compile(r"^[a-z0-9._-]{3,24}$")
 RATE_BUCKET = defaultdict(list)
-_DB_INITIALIZED = False
+_DB_READY = False
 
 
-def get_active_dc() -> tuple[str, dict]:
-    """Match active data center by request host, env var, or DEFAULT_DC_KEY."""
-    req_host = (request.headers.get("X-Forwarded-Host") or request.host or "").split(":")[0].lower()
-    for key, cfg in DATA_CENTERS.items():
-        cfg_host = urlparse(cfg["url"]).hostname or ""
-        if req_host and cfg_host.lower() == req_host:
-            return key, cfg
-
-    env_dc = (os.environ.get("DATA_CENTER") or os.environ.get("RENDER_REGION") or "").strip().lower()
-    for key, cfg in DATA_CENTERS.items():
-        if env_dc and (key.lower() == env_dc or cfg["region"].lower() == env_dc):
-            return key, cfg
-
-    fallback_key = DEFAULT_DC_KEY if DEFAULT_DC_KEY in DATA_CENTERS else next(iter(DATA_CENTERS))
-    return fallback_key, DATA_CENTERS[fallback_key]
+def current_dc() -> tuple[str, str]:
+    host = (request.headers.get("X-Forwarded-Host") or request.host or "").split(":")[0].lower()
+    for name, url in DATA_CENTERS.items():
+        if urlparse(url).hostname == host:
+            return name, url
+    first_name = next(iter(DATA_CENTERS))
+    return first_name, DATA_CENTERS[first_name]
 
 
 def bytes_to_io(data: bytes) -> str:
-    """Convert raw bytes to i/o binary string where i=1 and o=0."""
-    return "".join(
-        "".join("i" if bit == "1" else "o" for bit in f"{b:08b}")
-        for b in data
-    )
+    return "".join("".join("i" if b == "1" else "o" for b in f"{byte:08b}") for byte in data)
 
 
 def io_to_bytes(io_str: str) -> bytes:
-    """Convert 8-char-per-byte i/o binary string back to raw bytes."""
     if len(io_str) % 8 != 0:
-        raise ValueError("Invalid i/o binary length.")
-    bits = "".join("1" if ch == "i" else "0" if ch == "o" else "" for ch in io_str)
+        raise ValueError("Invalid length")
+    bits = "".join("1" if c == "i" else "0" if c == "o" else "" for c in io_str)
     if len(bits) != len(io_str):
-        raise ValueError("Invalid character in i/o binary.")
+        raise ValueError("Invalid char")
     return bytes(int(bits[i : i + 8], 2) for i in range(0, len(bits), 8))
 
 
 def encode_2layer_io(secret_hash: str) -> str:
-    """Layer 1: hash -> i/o binary. Layer 2: Layer 1 i/o string -> i/o binary."""
-    layer1_io = bytes_to_io(secret_hash.encode("utf-8"))
-    layer2_io = bytes_to_io(layer1_io.encode("ascii"))
-    return layer2_io
+    layer1 = bytes_to_io(secret_hash.encode("utf-8"))
+    return bytes_to_io(layer1.encode("ascii"))
 
 
 def decode_2layer_io(layer2_io: str) -> str:
-    """Decode 2-layer i/o binary back to the original hash string."""
-    layer1_io = io_to_bytes(layer2_io).decode("ascii")
-    secret_hash = io_to_bytes(layer1_io).decode("utf-8")
-    return secret_hash
+    layer1 = io_to_bytes(layer2_io).decode("ascii")
+    return io_to_bytes(layer1).decode("utf-8")
 
 
-class DBConnection:
-    def __init__(self, conn, is_postgres: bool):
+class DB:
+    def __init__(self, conn, is_pg: bool):
         self.conn = conn
-        self.is_postgres = is_postgres
+        self.is_pg = is_pg
 
     def __enter__(self):
         return self
@@ -121,89 +90,84 @@ class DBConnection:
         self.conn.close()
 
     def execute(self, sql: str, params: tuple = ()):
-        query = sql if self.is_postgres else sql.replace("%s", "?")
+        q = sql if self.is_pg else sql.replace("%s", "?")
         cur = self.conn.cursor()
-        cur.execute(query, params)
+        cur.execute(q, params)
         return cur
 
     def commit(self):
         self.conn.commit()
 
 
-def using_postgres() -> bool:
+def is_pg() -> bool:
     return bool(os.environ.get("DATABASE_URL")) and psycopg is not None
 
 
-def get_db() -> DBConnection:
+def get_db() -> DB:
     db_url = os.environ.get("DATABASE_URL")
     if db_url:
         if psycopg is None:
-            raise RuntimeError("psycopg is not installed for DATABASE_URL.")
-        conn = psycopg.connect(db_url, row_factory=dict_row)
-        return DBConnection(conn, is_postgres=True)
-
-    sqlite_path = os.environ.get("SQLITE_PATH", "usumail.db")
-    conn = sqlite3.connect(sqlite_path)
+            raise RuntimeError("psycopg missing")
+        return DB(psycopg.connect(db_url, row_factory=dict_row), True)
+    conn = sqlite3.connect(os.environ.get("SQLITE_PATH", "usumail.db"))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
-    return DBConnection(conn, is_postgres=False)
+    return DB(conn, False)
 
 
 def ensure_db():
-    global _DB_INITIALIZED
-    if _DB_INITIALIZED:
+    global _DB_READY
+    if _DB_READY:
         return
-    pg = using_postgres()
-    id_col = "SERIAL PRIMARY KEY" if pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
-    ts_col = "TIMESTAMPTZ NOT NULL DEFAULT NOW()" if pg else "TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP"
-
+    pg = is_pg()
+    id_type = "SERIAL PRIMARY KEY" if pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    ts_type = "TIMESTAMPTZ NOT NULL DEFAULT NOW()" if pg else "TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP"
     with get_db() as db:
         db.execute(f"""
             CREATE TABLE IF NOT EXISTS users (
-                id {id_col},
+                id {id_type},
                 username TEXT UNIQUE NOT NULL,
                 email TEXT UNIQUE NOT NULL,
                 password_io_2layer TEXT NOT NULL,
-                created_at {ts_col}
+                created_at {ts_type}
             );
         """)
         db.execute(f"""
             CREATE TABLE IF NOT EXISTS messages (
-                id {id_col},
+                id {id_type},
                 sender_email TEXT NOT NULL,
                 recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 subject TEXT NOT NULL,
                 body TEXT NOT NULL,
-                created_at {ts_col}
+                created_at {ts_type}
             );
         """)
         db.execute(f"""
             CREATE TABLE IF NOT EXISTS sent_messages (
-                id {id_col},
+                id {id_type},
                 sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 recipient_email TEXT NOT NULL,
                 subject TEXT NOT NULL,
                 body TEXT NOT NULL,
-                created_at {ts_col}
+                created_at {ts_type}
             );
         """)
         db.commit()
-    _DB_INITIALIZED = True
+    _DB_READY = True
 
 
 def rate_limited(key: str, limit: int = 10, window: int = 60) -> bool:
     now = time.time()
-    recent = [t for t in RATE_BUCKET[key] if now - t < window]
-    RATE_BUCKET[key] = recent
-    if len(recent) >= limit:
+    RATE_BUCKET[key] = [t for t in RATE_BUCKET[key] if now - t < window]
+    if len(RATE_BUCKET[key]) >= limit:
         return True
     RATE_BUCKET[key].append(now)
     return False
 
 
 def client_ip() -> str:
-    forwarded = request.headers.get("X-Forwarded-For", "")
-    return forwarded.split(",")[0].strip() or request.remote_addr or "unknown"
+    fwd = request.headers.get("X-Forwarded-For", "")
+    return fwd.split(",")[0].strip() or request.remote_addr or "unknown"
 
 
 def require_csrf() -> bool:
@@ -213,7 +177,7 @@ def require_csrf() -> bool:
 
 
 @app.after_request
-def apply_security_headers(resp):
+def security_headers(resp):
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["Referrer-Policy"] = "no-referrer"
@@ -227,29 +191,23 @@ def apply_security_headers(resp):
 def home():
     if "csrf_token" not in session:
         session["csrf_token"] = secrets.token_urlsafe(32)
-    dc_key, dc_cfg = get_active_dc()
+    dc_name, dc_url = current_dc()
     return render_template(
         "index.html",
         csrf_token=session["csrf_token"],
         domain=DOMAIN,
-        active_dc_key=dc_key,
-        active_dc=dc_cfg,
+        dc_name=dc_name,
+        dc_url=dc_url,
         data_centers=DATA_CENTERS,
     )
 
 
 @app.get("/api/me")
 def me():
-    dc_key, dc_cfg = get_active_dc()
+    dc_name, dc_url = current_dc()
     uid = session.get("user_id")
     if not uid:
-        return jsonify({
-            "user": None,
-            "csrf_token": session.get("csrf_token"),
-            "active_dc_key": dc_key,
-            "active_dc": dc_cfg,
-            "data_centers": DATA_CENTERS,
-        })
+        return jsonify({"user": None, "csrf_token": session.get("csrf_token"), "dc_name": dc_name, "dc_url": dc_url})
     try:
         ensure_db()
         with get_db() as db:
@@ -259,13 +217,7 @@ def me():
     if not row:
         session.clear()
         return jsonify({"user": None})
-    return jsonify({
-        "user": dict(row),
-        "csrf_token": session.get("csrf_token"),
-        "active_dc_key": dc_key,
-        "active_dc": dc_cfg,
-        "data_centers": DATA_CENTERS,
-    })
+    return jsonify({"user": dict(row), "csrf_token": session.get("csrf_token"), "dc_name": dc_name, "dc_url": dc_url})
 
 
 @app.post("/api/register")
@@ -273,7 +225,7 @@ def register():
     if not require_csrf():
         return jsonify({"error": "Invalid CSRF token."}), 403
     if rate_limited(f"reg:{client_ip()}", limit=5, window=300):
-        return jsonify({"error": "Too many attempts. Try again later."}), 429
+        return jsonify({"error": "Too many attempts."}), 429
 
     data = request.get_json(silent=True) or {}
     username = (data.get("username") or "").strip().lower()
@@ -283,33 +235,29 @@ def register():
     if not USERNAME_RE.match(username):
         return jsonify({"error": "Username must be 3-24 chars (a-z, 0-9, ., _, -)."}), 400
     if len(password) < 8 or len(password) > 128:
-        return jsonify({"error": "Password must be 8-128 characters."}), 400
+        return jsonify({"error": "Password must be 8-128 chars."}), 400
 
+    pw_2layer = encode_2layer_io(generate_password_hash(password))
     email = f"{username}@{DOMAIN}"
-    pw_hash = generate_password_hash(password)
-    pw_2layer_io = encode_2layer_io(pw_hash)
 
     try:
         ensure_db()
         with get_db() as db:
-            if using_postgres():
+            if is_pg():
                 row = db.execute(
                     "INSERT INTO users (username, email, password_io_2layer) VALUES (%s, %s, %s) RETURNING id, username, email",
-                    (username, email, pw_2layer_io),
+                    (username, email, pw_2layer),
                 ).fetchone()
             else:
                 cur = db.execute(
                     "INSERT INTO users (username, email, password_io_2layer) VALUES (%s, %s, %s)",
-                    (username, email, pw_2layer_io),
+                    (username, email, pw_2layer),
                 )
-                row = db.execute(
-                    "SELECT id, username, email FROM users WHERE id = %s",
-                    (cur.lastrowid,),
-                ).fetchone()
+                row = db.execute("SELECT id, username, email FROM users WHERE id = %s", (cur.lastrowid,)).fetchone()
             db.commit()
     except Exception as exc:
         if "unique" in str(exc).lower():
-            return jsonify({"error": "That Usumail address is already taken."}), 409
+            return jsonify({"error": "Username already taken."}), 409
         return jsonify({"error": "Database unavailable."}), 503
 
     session.clear()
@@ -324,7 +272,7 @@ def login():
     if not require_csrf():
         return jsonify({"error": "Invalid CSRF token."}), 403
     if rate_limited(f"login:{client_ip()}", limit=8, window=300):
-        return jsonify({"error": "Too many login attempts. Wait 5 minutes."}), 429
+        return jsonify({"error": "Too many login attempts."}), 429
 
     data = request.get_json(silent=True) or {}
     raw_user = (data.get("username") or "").strip().lower()
@@ -348,7 +296,7 @@ def login():
     try:
         stored_hash = decode_2layer_io(user["password_io_2layer"])
     except Exception:
-        return jsonify({"error": "Stored credential format error."}), 500
+        return jsonify({"error": "Credential error."}), 500
 
     if not check_password_hash(stored_hash, password):
         return jsonify({"error": "Invalid username or password."}), 401
@@ -386,54 +334,39 @@ def list_messages():
                 return jsonify({"error": "User not found."}), 401
             my_email = me_row["email"]
 
-            inbox_rows = db.execute(
-                """
-                SELECT id, sender_email, %s AS recipient_email, subject, body, created_at
-                FROM messages
-                WHERE recipient_id = %s
-                ORDER BY id DESC
-                LIMIT 100
-                """,
+            inbox = db.execute(
+                "SELECT id, sender_email, %s AS recipient_email, subject, body, created_at FROM messages WHERE recipient_id = %s ORDER BY id DESC LIMIT 100",
                 (my_email, uid),
             ).fetchall()
-
-            sent_rows = db.execute(
-                """
-                SELECT id, %s AS sender_email, recipient_email, subject, body, created_at
-                FROM sent_messages
-                WHERE sender_id = %s
-                ORDER BY id DESC
-                LIMIT 100
-                """,
+            sent = db.execute(
+                "SELECT id, %s AS sender_email, recipient_email, subject, body, created_at FROM sent_messages WHERE sender_id = %s ORDER BY id DESC LIMIT 100",
                 (my_email, uid),
             ).fetchall()
     except Exception:
         return jsonify({"error": "Database unavailable."}), 503
 
-    combined = []
-    for r in inbox_rows:
-        item = dict(r)
-        item["is_inbox"] = True
-        combined.append(item)
-    for r in sent_rows:
-        item = dict(r)
-        item["is_inbox"] = False
-        combined.append(item)
+    out = []
+    for r in inbox:
+        d = dict(r)
+        d["is_inbox"] = True
+        out.append(d)
+    for r in sent:
+        d = dict(r)
+        d["is_inbox"] = False
+        out.append(d)
 
-    for item in combined:
+    for item in out:
         ts = item.get("created_at")
-        if hasattr(ts, "astimezone"):
-            item["created_at"] = ts.astimezone(timezone.utc).isoformat()
-        else:
-            item["created_at"] = str(ts)
+        item["created_at"] = ts.astimezone(timezone.utc).isoformat() if hasattr(ts, "astimezone") else str(ts)
 
-    combined.sort(key=lambda x: x["created_at"], reverse=True)
-    return jsonify({"messages": combined[:100]})
+    out.sort(key=lambda x: x["created_at"], reverse=True)
+    return jsonify({"messages": out[:100]})
 
 
 @app.post("/api/cluster/deliver")
 def cluster_deliver():
-    """Internal endpoint for another Usumail data center to deliver mail to a local user."""
+    if not CLUSTER_SECRET:
+        return jsonify({"error": "Cluster secret not set"}), 503
     provided = request.headers.get("X-Cluster-Secret", "")
     if not provided or not secrets.compare_digest(provided, CLUSTER_SECRET):
         return jsonify({"error": "Forbidden"}), 403
@@ -450,13 +383,9 @@ def cluster_deliver():
     try:
         ensure_db()
         with get_db() as db:
-            recipient = db.execute(
-                "SELECT id, email FROM users WHERE username = %s",
-                (target_username,),
-            ).fetchone()
+            recipient = db.execute("SELECT id FROM users WHERE username = %s", (target_username,)).fetchone()
             if not recipient:
-                return jsonify({"error": "Not found on this DC"}), 404
-
+                return jsonify({"error": "User not on this DC"}), 404
             db.execute(
                 "INSERT INTO messages (sender_email, recipient_id, subject, body) VALUES (%s, %s, %s, %s)",
                 (sender_email, recipient["id"], subject, body),
@@ -476,7 +405,7 @@ def send_message():
     if not require_csrf():
         return jsonify({"error": "Invalid CSRF token."}), 403
     if rate_limited(f"send:{uid}", limit=20, window=60):
-        return jsonify({"error": "Rate limit reached. Slow down."}), 429
+        return jsonify({"error": "Rate limit reached."}), 429
 
     data = request.get_json(silent=True) or {}
     to_raw = (data.get("to") or "").strip().lower()
@@ -488,7 +417,7 @@ def send_message():
 
     if "@" in to_raw:
         if not to_raw.endswith(f"@{DOMAIN}"):
-            return jsonify({"error": f"External addresses blocked. You can only email @{DOMAIN} users."}), 400
+            return jsonify({"error": f"Only @{DOMAIN} users allowed."}), 400
         target_username = to_raw.removesuffix(f"@{DOMAIN}")
     else:
         target_username = to_raw
@@ -497,7 +426,7 @@ def send_message():
         return jsonify({"error": f"Invalid @{DOMAIN} recipient."}), 400
 
     target_email = f"{target_username}@{DOMAIN}"
-    active_key, active_dc = get_active_dc()
+    active_name, active_url = current_dc()
 
     try:
         ensure_db()
@@ -507,12 +436,7 @@ def send_message():
                 return jsonify({"error": "Authentication required."}), 401
             sender_email = sender_row["email"]
 
-            # 1. Try local data center first
-            recipient = db.execute(
-                "SELECT id, email FROM users WHERE username = %s",
-                (target_username,),
-            ).fetchone()
-
+            recipient = db.execute("SELECT id, email FROM users WHERE username = %s", (target_username,)).fetchone()
             if recipient:
                 db.execute(
                     "INSERT INTO messages (sender_email, recipient_id, subject, body) VALUES (%s, %s, %s, %s)",
@@ -523,40 +447,38 @@ def send_message():
                     (uid, recipient["email"], subject, body),
                 )
                 db.commit()
-                return jsonify({"ok": True, "to": recipient["email"], "delivered_dc": active_dc["name"]}), 201
+                return jsonify({"ok": True, "to": recipient["email"], "delivered_dc": active_name}), 201
 
-            # 2. Try other configured data centers in DATA_CENTERS
-            for dc_key, dc_cfg in DATA_CENTERS.items():
-                if dc_key == active_key:
-                    continue
-                target_url = dc_cfg["url"].rstrip("/") + "/api/cluster/deliver"
-                try:
-                    resp = requests.post(
-                        target_url,
-                        headers={"X-Cluster-Secret": CLUSTER_SECRET},
-                        json={
-                            "target_username": target_username,
-                            "sender_email": sender_email,
-                            "subject": subject,
-                            "body": body,
-                        },
-                        timeout=6,
-                    )
-                    if resp.status_code == 201:
-                        db.execute(
-                            "INSERT INTO sent_messages (sender_id, recipient_email, subject, body) VALUES (%s, %s, %s, %s)",
-                            (uid, target_email, subject, body),
+            if CLUSTER_SECRET:
+                for name, url in DATA_CENTERS.items():
+                    if url.rstrip("/") == active_url.rstrip("/"):
+                        continue
+                    try:
+                        resp = requests.post(
+                            url.rstrip("/") + "/api/cluster/deliver",
+                            headers={"X-Cluster-Secret": CLUSTER_SECRET},
+                            json={
+                                "target_username": target_username,
+                                "sender_email": sender_email,
+                                "subject": subject,
+                                "body": body,
+                            },
+                            timeout=6,
                         )
-                        db.commit()
-                        return jsonify({"ok": True, "to": target_email, "delivered_dc": dc_cfg["name"]}), 201
-                except Exception:
-                    continue
+                        if resp.status_code == 201:
+                            db.execute(
+                                "INSERT INTO sent_messages (sender_id, recipient_email, subject, body) VALUES (%s, %s, %s, %s)",
+                                (uid, target_email, subject, body),
+                            )
+                            db.commit()
+                            return jsonify({"ok": True, "to": target_email, "delivered_dc": name}), 201
+                    except Exception:
+                        continue
 
-            return jsonify({"error": f"No Usumail user found for {target_email} on any data center."}), 404
+            return jsonify({"error": f"No @{DOMAIN} user found for {target_username}."}), 404
     except Exception:
         return jsonify({"error": "Database unavailable."}), 503
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
